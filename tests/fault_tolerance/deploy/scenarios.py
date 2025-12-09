@@ -336,6 +336,96 @@ class TokenOverflowFailure(Failure):
 
 
 @dataclass
+class HardwareFault(Failure):
+    """Failure type for CUDA hardware fault injection using runtime toggle."""
+
+    xid_type: int = 79  # XID error code (74, 79, 48, etc.)
+    target_gpu: Optional[int] = None  # Specific GPU to inject fault on
+    toggle_delay: int = 60  # Seconds to wait before toggling fault ON
+
+    def __init__(
+        self,
+        time: int,
+        service_names: list[str],
+        xid_type: int = 79,
+        target_gpu: Optional[int] = None,
+        toggle_delay: int = 60,
+    ):
+        """Initialize HardwareFault with toggle support.
+
+        Args:
+            time: Time to wait in seconds before enabling fault toggle
+            service_names: Names of DGD services to inject faults into
+            xid_type: XID error type (74=NVLink, 79=GPU fell off bus, etc.)
+            target_gpu: Specific GPU ID to target (None = all GPUs)
+            toggle_delay: Seconds to wait before toggling (allows initialization)
+        """
+        super().__init__(time=time, service_names=service_names)
+        self.xid_type = xid_type
+        self.target_gpu = target_gpu
+        self.toggle_delay = toggle_delay
+
+    async def execute(
+        self, deployment: ManagedDeployment, logger: logging.Logger
+    ) -> list[str]:
+        """Execute CUDA fault injection using runtime toggle."""
+        from tests.fault_tolerance.hardware.fault_injection_service.helpers.cuda_fault_injection import (
+            CUDAFaultInjector,
+        )
+
+        logger.info(f"\n{'='*80}")
+        logger.info(f"Hardware Fault Injection: XID {self.xid_type}")
+        if self.target_gpu is not None:
+            logger.info(f"Target GPU: {self.target_gpu}")
+        logger.info(f"Toggle delay: {self.toggle_delay}s")
+        logger.info(f"{'='*80}\n")
+
+        cuda_injector = CUDAFaultInjector()
+        namespace = deployment.namespace
+
+        # Step 1: Wait for toggle delay (allow full initialization)
+        logger.info(
+            f"[1/3] Waiting {self.toggle_delay}s for engines to fully initialize..."
+        )
+        await asyncio.sleep(self.toggle_delay)
+        logger.info("    ✓ Initialization period complete")
+
+        # Step 2: Get target pods
+        logger.info(f"[2/3] Getting pods for services: {self.service_names}")
+        service_pod_dict = deployment.get_pods(self.service_names)
+        all_pods = []
+        for service_name, pods in service_pod_dict.items():
+            logger.info(f"    → Service '{service_name}': {len(pods)} pods")
+            all_pods.extend([pod.api_pod for pod in pods])
+
+        if not all_pods:
+            logger.error("    ✗ No pods found for fault injection")
+            return []
+
+        # Step 3: Toggle CUDA faults ON
+        logger.info(f"[3/3] Toggling CUDA faults ON for {len(all_pods)} pods...")
+        logger.info(f"    → XID Type: {self.xid_type}")
+        if self.target_gpu is not None:
+            logger.info(f"    → Target GPU: {self.target_gpu}")
+
+        if cuda_injector.enable_cuda_faults_via_toggle(
+            pods=all_pods, namespace=namespace, enable=True
+        ):
+            logger.info("    ✓ CUDA faults enabled via runtime toggle")
+            logger.info("    → Faults will trigger on next CUDA call")
+        else:
+            logger.error("    ✗ Failed to toggle CUDA faults ON")
+
+        # Return affected pod names
+        return [pod.metadata.name for pod in all_pods]
+
+    def get_failure_key(self) -> str:
+        """Get the failure key for the hardware fault."""
+        gpu_suffix = f"_gpu{self.target_gpu}" if self.target_gpu is not None else ""
+        return f"xid_{self.xid_type}{gpu_suffix}"
+
+
+@dataclass
 class Scenario:
     deployment: DeploymentSpec
     load: Load
@@ -967,3 +1057,54 @@ add_token_overflow_scenarios()
 
 # Add the rolling upgrade scenarios
 add_rolling_upgrade_scenarios()
+
+
+def add_hardware_fault_scenarios():
+    """Add hardware fault scenarios using runtime toggle feature."""
+    # Only add for vLLM MoE (requires multi-GPU setup)
+    backend = "vllm"
+    worker_mode = "agg"
+    
+    # Use MoE template which already has hostPath volume for toggle
+    deployment_info = _create_deployment_info(
+        backend, "tests/fault_tolerance/deploy/templates/vllm/moe_agg.yaml"
+    )
+    deployment_spec: DeploymentSpec = deployment_info["spec"]
+    
+    # MoE load configuration - higher request count for longer test duration
+    moe_load = Load(
+        clients=3,  # Fewer clients for MoE testing
+        requests_per_client=100,  # Longer duration to allow toggle + fault trigger
+        input_token_length=100,
+        output_token_length=100,
+        max_retries=3,
+        sla=None,
+        client_type="aiperf",
+        max_request_rate=0.5,  # Lower rate for MoE
+    )
+    
+    model = "deepseek-ai/DeepSeek-V2-Lite"
+    
+    # XID 74: NVLink error on GPU 2
+    # Tests multi-GPU communication failure (EngineCore_DP2)
+    scenario_name = f"{backend}-moe-{worker_mode}-tp-{deployment_spec.tp}-dp-{deployment_spec.dp}-xid-74"
+    
+    failure = HardwareFault(
+        time=0,  # Start monitoring immediately
+        service_names=["VllmDecodeWorker"],
+        xid_type=74,  # NVLink error
+        target_gpu=2,  # Target GPU 2 specifically
+        toggle_delay=60,  # Wait 60s for full initialization before toggle
+    )
+    
+    scenarios[scenario_name] = Scenario(
+        deployment=deployment_spec,
+        load=moe_load,
+        failures=[failure],
+        model=model,
+        backend=backend,
+    )
+
+
+# Add the hardware fault scenarios (toggle-based)
+add_hardware_fault_scenarios()

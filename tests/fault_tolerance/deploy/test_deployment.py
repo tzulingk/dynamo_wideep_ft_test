@@ -220,6 +220,77 @@ def _terminate_client_processes(
         logger.warning("No client processes provided to terminate")
 
 
+async def _setup_hardware_faults(
+    failures: list[Failure],
+    deployment_spec: DeploymentSpec,
+    namespace: str,
+    logger: logging.Logger,
+) -> bool:
+    """
+    Setup hardware fault injection BEFORE deployment starts.
+    
+    For HardwareFault failures, this:
+    1. Creates ConfigMap with CUDA fault library
+    2. Patches deployment spec to include LD_PRELOAD and init container
+    3. Sets injection to DISABLED initially (will be toggled on during test)
+    
+    Returns:
+        True if hardware faults were configured
+    """
+    from tests.fault_tolerance.deploy.scenarios import HardwareFault
+    
+    # Check if any failures are HardwareFaults
+    hardware_faults = [f for f in failures if isinstance(f, HardwareFault)]
+    
+    if not hardware_faults:
+        return False
+    
+    logger.info(f"\n{'='*80}")
+    logger.info(f"Setting up hardware fault injection for {len(hardware_faults)} fault(s)")
+    logger.info(f"{'='*80}\n")
+    
+    from tests.fault_tolerance.hardware.fault_injection_service.helpers.cuda_fault_injection import (
+        CUDAFaultInjector,
+    )
+    
+    cuda_injector = CUDAFaultInjector()
+    
+    # Step 1: Create ConfigMap with library
+    logger.info("[1/2] Creating ConfigMap with CUDA fault injection library...")
+    if not cuda_injector.create_configmap_with_library(namespace):
+        logger.error("    ✗ Failed to create ConfigMap")
+        return False
+    logger.info("    ✓ ConfigMap created")
+    
+    # Step 2: Patch deployment for EACH hardware fault
+    for hw_fault in hardware_faults:
+        logger.info(f"\n[2/2] Patching deployment for XID {hw_fault.xid_type}...")
+        logger.info(f"    → Target GPU: {hw_fault.target_gpu if hw_fault.target_gpu is not None else 'all'}")
+        logger.info(f"    → Toggle delay: {hw_fault.toggle_delay}s")
+        logger.info(f"    → Initial state: DISABLED (will toggle ON after {hw_fault.toggle_delay}s)")
+        
+        if not cuda_injector.patch_deployment_for_cuda_fault(
+            deployment_name=deployment_spec.name,
+            namespace=namespace,
+            target_node=None,  # Don't pin to specific node
+            xid_type=hw_fault.xid_type,
+            after_step=None,  # Use toggle instead
+            after_seconds=None,  # Disabled - using toggle
+            target_gpu=hw_fault.target_gpu,
+        ):
+            logger.error("    ✗ Failed to patch deployment")
+            return False
+        
+        logger.info("    ✓ Deployment patched with LD_PRELOAD and fault library")
+        logger.info("    ✓ Pods will start with injection DISABLED")
+    
+    logger.info(f"\n{'='*80}")
+    logger.info("Hardware fault setup complete")
+    logger.info(f"{'='*80}\n")
+    
+    return True
+
+
 async def _inject_failures(
     failures: list[Failure],
     logger: logging.Logger,
@@ -491,6 +562,14 @@ async def test_fault_scenario(
     model = model or "Qwen/Qwen3-0.6B"
 
     scenario.deployment.set_logging(True, "info")
+
+    # Setup hardware faults BEFORE deployment (if any)
+    await _setup_hardware_faults(
+        scenario.failures,
+        scenario.deployment,
+        namespace,
+        logger,
+    )
 
     async with ManagedDeployment(
         namespace=namespace,

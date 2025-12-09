@@ -60,6 +60,7 @@ static const xid_mapping_t xid_mappings[] = {
 
 // Get XID type and corresponding CUDA error
 // Supports runtime toggling via /tmp/cuda_fault_enabled file
+// Supports GPU-specific targeting via CUDA_FAULT_GPU_ID
 static void
 get_fault_config(int* inject, int* xid_type, cudaError_t* error_code)
 {
@@ -67,12 +68,22 @@ get_fault_config(int* inject, int* xid_type, cudaError_t* error_code)
   static int env_inject = 0;   // From environment variable
   static int cached_xid = 79;  // Default to XID 79
   static cudaError_t cached_error = cudaErrorNoDevice;
+  static int target_gpu_id = -1;  // -1 = all GPUs, >=0 = specific GPU only
 
   if (!initialized) {
     // Check if injection is enabled via environment
     char* env = getenv("CUDA_FAULT_INJECTION_ENABLED");
     if (env) {
       env_inject = (strcmp(env, "1") == 0 || strcmp(env, "true") == 0);
+    }
+
+    // Get target GPU ID (if specified)
+    char* gpu_env = getenv("CUDA_FAULT_GPU_ID");
+    if (gpu_env) {
+      target_gpu_id = atoi(gpu_env);
+      fprintf(stderr, "[CUDA FAULT INJECTION] Targeting GPU %d only\n", target_gpu_id);
+    } else {
+      fprintf(stderr, "[CUDA FAULT INJECTION] Targeting ALL GPUs\n");
     }
 
     // Get XID type
@@ -132,14 +143,43 @@ get_fault_config(int* inject, int* xid_type, cudaError_t* error_code)
   *error_code = cached_error;
 }
 
-// Check if fault should be injected
+// Check if fault should be injected on current GPU
 static int
 should_inject_fault()
 {
   int inject, xid;
   cudaError_t error;
   get_fault_config(&inject, &xid, &error);
-  return inject;
+  
+  if (!inject) {
+    return 0;  // Injection disabled
+  }
+  
+  // Check if we're targeting a specific GPU
+  static int target_gpu_id = -2;  // -2 = uninitialized, -1 = all GPUs
+  if (target_gpu_id == -2) {
+    char* gpu_env = getenv("CUDA_FAULT_GPU_ID");
+    target_gpu_id = gpu_env ? atoi(gpu_env) : -1;
+  }
+  
+  // If targeting all GPUs, inject immediately
+  if (target_gpu_id < 0) {
+    return 1;
+  }
+  
+  // Get current GPU device to check if it matches target
+  int current_device = -1;
+  typedef cudaError_t (*cudaGetDevice_t)(int*);
+  cudaGetDevice_t real_get_device = (cudaGetDevice_t)dlsym(RTLD_NEXT, "cudaGetDevice");
+  
+  if (real_get_device && real_get_device(&current_device) == cudaSuccess) {
+    // Only inject if current device matches target
+    if (current_device == target_gpu_id) {
+      return 1;
+    }
+  }
+  
+  return 0;  // Don't inject on this GPU
 }
 
 // Get the error code to return
@@ -189,7 +229,31 @@ cudaGetDeviceCount(int* count)
 cudaError_t
 cudaSetDevice(int device)
 {
-  if (should_inject_fault()) {
+  // Check if we're targeting a specific GPU
+  static int target_gpu_id = -2;  // -2 = uninitialized
+  if (target_gpu_id == -2) {
+    char* gpu_env = getenv("CUDA_FAULT_GPU_ID");
+    target_gpu_id = gpu_env ? atoi(gpu_env) : -1;
+  }
+  
+  // For GPU-specific targeting, check if this is the target device
+  int should_inject = 0;
+  if (target_gpu_id < 0) {
+    // Targeting all GPUs - use normal check
+    should_inject = should_inject_fault();
+  } else if (device == target_gpu_id) {
+    // This is the target GPU - check if injection is enabled
+    int inject, xid;
+    cudaError_t error;
+    get_fault_config(&inject, &xid, &error);
+    should_inject = inject;
+    
+    if (should_inject) {
+      fprintf(stderr, "[CUDA FAULT INJECTION] cudaSetDevice(%d) - TARGET GPU, injecting fault!\n", device);
+    }
+  }
+  
+  if (should_inject) {
     cudaError_t error = get_error_code();
     log_intercept("cudaSetDevice", error);
     return error;
