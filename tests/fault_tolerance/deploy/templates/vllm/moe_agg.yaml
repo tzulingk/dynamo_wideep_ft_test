@@ -6,26 +6,38 @@ kind: DynamoGraphDeployment
 metadata:
   name: vllm-moe-agg
 spec:
+  # Mount shared model cache PVC to avoid HuggingFace rate limits
+  pvcs:
+    - name: model-cache-pvc
+      create: false  # Use existing model-cache-pvc
   services:
     Frontend:
       dynamoNamespace: vllm-moe-agg
       componentType: frontend
       replicas: 1
+      volumeMounts:
+        - name: model-cache-pvc
+          mountPoint: /root/.cache/huggingface
       extraPodSpec:
+        imagePullSecrets:
+          - name: nvcr-imagepullsecret
         mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+          image: nvcr.io/nvidian/dynamo-dev/tzulingk-dynamo-vllm:runtime_inject_fix2
     VllmDecodeWorker:
       envFromSecret: hf-token-secret
       dynamoNamespace: vllm-moe-agg
       componentType: worker
       replicas: 1
+      volumeMounts:
+        - name: model-cache-pvc
+          mountPoint: /root/.cache/huggingface
       resources:
         requests:
           memory: "50Gi"
-          gpu: "2"
+          gpu: "4"
         limits:
           memory: "100Gi"
-          gpu: "2"
+          gpu: "4"
       envs:
         - name: DYN_SYSTEM_ENABLED
           value: "true"
@@ -41,16 +53,25 @@ spec:
         - name: VLLM_WORKER_MULTIPROC_METHOD
           value: "spawn"
         - name: CUDA_VISIBLE_DEVICES
-          value: "0,1"
+          value: "0,1,2,3"
         - name: VLLM_DEBUG
           value: "1"
         - name: VLLM_LOGGING_LEVEL
           value: "DEBUG"
+        - name: FLASHINFER_DISABLE_VERSION_CHECK
+          value: "1"
+        - name: DYN_SYSTEM_ENABLED
+          value: "true"
+        # NEW: Exception injection for testing
+        # - name: VLLM_TEST_INJECT_ERROR_DP_RANK
+        #   value: "1"
+        # - name: VLLM_TEST_INJECT_ERROR_STEP
+        #   value: "2"
       extraPodSpec:
         imagePullSecrets:
-        - name: nvcr-imagepullsecret
+          - name: nvcr-imagepullsecret
         mainContainer:
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:my-tag
+          image: nvcr.io/nvidian/dynamo-dev/tzulingk-dynamo-vllm:runtime_inject_fix2 
           workingDir: /workspace/examples/backends/vllm
           command:
           - python3
@@ -60,22 +81,27 @@ spec:
             - --model
             - deepseek-ai/DeepSeek-V2-Lite
             - --trust-remote-code
+            - --disable-log-requests
             - --tensor-parallel-size
             - "1"
             - --data-parallel-size
-            - "2"
+            - "4"
             - --gpu-memory-utilization
-            - "0.5"
+            - "0.4"
             - --max-model-len
             - "1024"
             - --enable-expert-parallel
-            - --enable-elastic-ep
             - --enable-eplb
+            - --fault-tolerance    
             - --eplb-config.num_redundant_experts
-            - "24"
+            - "64"
             - --eplb-config.window_size
             - "100"
             - --eplb-config.step_interval
             - "10"
+            - --eplb-config.log_balancedness
+            - "true"
+          #   - --eplb-config.mask_out_gpu_after.1
+          #  - "3"
             - --no-enable-prefix-caching
             - --enforce-eager
