@@ -1065,6 +1065,10 @@ def add_hardware_fault_scenarios():
     backend = "vllm"
     worker_mode = "agg"
     
+    # TP and DP sizes for MoE configuration (from moe_agg.yaml)
+    tp_size = 1  # Tensor parallel size
+    dp_size = 4  # Data parallel size (4 GPUs, testing GPU 2)
+    
     # Use MoE template which already has hostPath volume for toggle
     deployment_info = _create_deployment_info(
         backend, "tests/fault_tolerance/deploy/templates/vllm/moe_agg.yaml"
@@ -1087,7 +1091,7 @@ def add_hardware_fault_scenarios():
     
     # XID 74: NVLink error on GPU 2
     # Tests multi-GPU communication failure (EngineCore_DP2)
-    scenario_name = f"{backend}-moe-{worker_mode}-tp-{deployment_spec.tp}-dp-{deployment_spec.dp}-xid-74"
+    scenario_name = f"{backend}-moe-{worker_mode}-tp-{tp_size}-dp-{dp_size}-xid-74"
     
     failure = HardwareFault(
         time=0,  # Start monitoring immediately

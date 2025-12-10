@@ -41,6 +41,11 @@ spec:
       envs:
         - name: DYN_SYSTEM_ENABLED
           value: "true"
+        # Disable canary health check - these tests expect full control over requests
+        # sent to the workers where canary health check intermittently sends dummy
+        # requests to workers interfering with the test process
+        - name: DYN_HEALTH_CHECK_ENABLED
+          value: "false"
         # MoE-specific environment variables
         - name: VLLM_ALL2ALL_BACKEND
           value: "pplx"
