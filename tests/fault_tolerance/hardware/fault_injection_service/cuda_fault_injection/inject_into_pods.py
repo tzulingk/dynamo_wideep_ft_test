@@ -159,7 +159,7 @@ def _patch_service_for_injection(
     if "env" not in service["extraPodSpec"]["mainContainer"]:
         service["extraPodSpec"]["mainContainer"]["env"] = []
 
-    # Remove existing LD_PRELOAD, CUDA_FAULT_INJECTION_ENABLED, and CUDA_XID_TYPE if present
+    # Remove existing LD_PRELOAD, CUDA_FAULT_INJECTION_ENABLED, CUDA_XID_TYPE, and CUDA_FAULT_GPU_ID if present
     service["extraPodSpec"]["mainContainer"]["env"] = [
         env
         for env in service["extraPodSpec"]["mainContainer"]["env"]
@@ -168,6 +168,7 @@ def _patch_service_for_injection(
             "LD_PRELOAD",
             "CUDA_FAULT_INJECTION_ENABLED",
             "CUDA_XID_TYPE",
+            "CUDA_FAULT_GPU_ID",
         ]
     ]
 
@@ -347,6 +348,7 @@ def patch_deployment_env(
     target_node=None,
     xid_type=79,
     passthrough_mode=False,
+    target_gpu=None,
 ):
     """Patch deployment to add/remove LD_PRELOAD environment variable.
 
@@ -360,6 +362,7 @@ def patch_deployment_env(
         xid_type: XID error type to simulate (79, 48, 94, 95, 43, 74). Default: 79
         passthrough_mode: If True, set CUDA_FAULT_INJECTION_ENABLED=0 (library loaded but disabled)
                          Allows baseline testing before enabling faults via toggle
+        target_gpu: Specific GPU ID to target (None = all GPUs)
     """
     custom_api = client.CustomObjectsApi()
     apps_api = client.AppsV1Api()
@@ -421,6 +424,13 @@ def patch_deployment_env(
                     },
                     {"name": "CUDA_XID_TYPE", "value": str(xid_type)},
                 ]
+                
+                # Add GPU targeting if specified
+                if target_gpu is not None:
+                    new_envs.append({
+                        "name": "CUDA_FAULT_GPU_ID",
+                        "value": str(target_gpu)
+                    })
 
             # Patch worker services (VllmDecodeWorker and VllmPrefillWorker)
             services_to_patch = ["VllmDecodeWorker", "VllmPrefillWorker"]
@@ -580,12 +590,12 @@ def patch_deployment_env(
         if container.env is None:
             container.env = []
 
-        # Remove existing LD_PRELOAD, CUDA_FAULT_INJECTION_ENABLED, and CUDA_XID_TYPE
+        # Remove existing LD_PRELOAD, CUDA_FAULT_INJECTION_ENABLED, CUDA_XID_TYPE, and CUDA_FAULT_GPU_ID
         container.env = [
             e
             for e in container.env
             if e.name
-            not in ["LD_PRELOAD", "CUDA_FAULT_INJECTION_ENABLED", "CUDA_XID_TYPE"]
+            not in ["LD_PRELOAD", "CUDA_FAULT_INJECTION_ENABLED", "CUDA_XID_TYPE", "CUDA_FAULT_GPU_ID"]
         ]
 
         if enable:
@@ -603,6 +613,11 @@ def patch_deployment_env(
             container.env.append(
                 client.V1EnvVar(name="CUDA_XID_TYPE", value=str(xid_type))
             )
+            # Add GPU targeting if specified
+            if target_gpu is not None:
+                container.env.append(
+                    client.V1EnvVar(name="CUDA_FAULT_GPU_ID", value=str(target_gpu))
+                )
 
     try:
         apps_api.patch_namespaced_deployment(deployment_name, namespace, deployment)

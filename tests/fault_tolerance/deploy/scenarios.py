@@ -396,7 +396,7 @@ class HardwareFault(Failure):
         all_pods = []
         for service_name, pods in service_pod_dict.items():
             logger.info(f"    → Service '{service_name}': {len(pods)} pods")
-            all_pods.extend([pod.api_pod for pod in pods])
+            all_pods.extend(pods)  # kr8s Pod objects have .spec and .metadata attributes
 
         if not all_pods:
             logger.error("    ✗ No pods found for fault injection")

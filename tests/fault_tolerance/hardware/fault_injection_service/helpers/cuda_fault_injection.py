@@ -10,13 +10,14 @@ Provides tools to inject CUDA faults that simulate GPU hardware failures
 (like XID 79 - GPU falls off the bus).
 """
 
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import List, Optional
 
-from kubernetes import client
+from kubernetes import client, config as k8s_config
 from kubernetes.client.rest import ApiException
 
 
@@ -39,6 +40,22 @@ class CUDAFaultInjector:
         self.lib_dir = lib_dir
         self.lib_path = lib_dir / "cuda_intercept.so"
         self.lib_built = False
+        
+        # Load Kubernetes config (only when CUDA fault injection is needed)
+        # Detect if running in-cluster or locally
+        self.in_cluster = os.getenv("KUBERNETES_SERVICE_HOST") is not None
+        
+        try:
+            if self.in_cluster:
+                k8s_config.load_incluster_config()
+            else:
+                k8s_config.load_kube_config()
+        except Exception as e:
+            # Config might already be loaded - not a fatal error
+            print(f"Note: Could not load k8s config (may already be loaded): {e}")
+        
+        # Initialize Kubernetes client for ConfigMap/Deployment operations
+        self.k8s_core = client.CoreV1Api()
 
     def build_library(self) -> bool:
         """
@@ -145,6 +162,161 @@ class CUDAFaultInjector:
             # If we can't read the deployment, assume it's not deployed
             return False
 
+    def patch_deployment_spec_for_cuda_fault(
+        self,
+        deployment_spec,
+        service_names: List[str],
+        xid_type: int = 79,
+        passthrough_mode: bool = False,
+        target_gpu: Optional[int] = None,
+    ) -> bool:
+        """
+        Patch deployment spec (Python object) to enable CUDA fault injection.
+        
+        This modifies the deployment_spec object BEFORE it's deployed to Kubernetes.
+
+        Adds to specified services:
+        - ConfigMap volume with library source
+        - Init container to compile library
+        - LD_PRELOAD environment variable
+        - CUDA_XID_TYPE environment variable
+        - CUDA_FAULT_GPU_ID environment variable (if target_gpu specified)
+        - CUDA_FAULT_INJECTION_ENABLED (0 in passthrough mode, 1 otherwise)
+        - hostPath volume for persistent toggle file
+
+        Args:
+            deployment_spec: DeploymentSpec object to modify
+            service_names: List of service names to inject faults into (e.g., ["VllmDecodeWorker"])
+            xid_type: XID error type to simulate (79, 48, 94, 95, 43, 74). Default: 79
+            passthrough_mode: If True, set CUDA_FAULT_INJECTION_ENABLED=0
+                            (library loaded but faults disabled for baseline)
+            target_gpu: Specific GPU ID to target (None = all GPUs)
+
+        Returns:
+            True if patching succeeded
+        """
+        if xid_type not in self.VALID_XID_TYPES:
+            print(
+                f"    ✗ Invalid xid_type: {xid_type}. Valid values: {sorted(self.VALID_XID_TYPES)}"
+            )
+            return False
+
+        print(f"\n[→] Patching deployment spec for CUDA fault injection (XID {xid_type})...")
+        
+        # Prepare environment variables
+        fault_enabled_value = "0" if passthrough_mode else "1"
+        lib_path = "/cuda-fault/cuda_intercept.so"
+        
+        env_vars = [
+            {"name": "LD_PRELOAD", "value": lib_path},
+            {"name": "CUDA_FAULT_INJECTION_ENABLED", "value": fault_enabled_value},
+            {"name": "CUDA_XID_TYPE", "value": str(xid_type)},
+        ]
+        
+        if target_gpu is not None:
+            env_vars.append({"name": "CUDA_FAULT_GPU_ID", "value": str(target_gpu)})
+            print(f"    → Targeting GPU {target_gpu} only")
+        
+        # Patch each service
+        for service_name in service_names:
+            print(f"    → Patching service: {service_name}")
+            
+            try:
+                service = deployment_spec[service_name]
+                service_dict = deployment_spec._deployment_spec["spec"]["services"][service_name]
+                
+                # Add environment variables
+                for env_var in env_vars:
+                    deployment_spec.set_service_env_var(service_name, env_var["name"], env_var["value"])
+                
+                # Ensure extraPodSpec exists
+                if "extraPodSpec" not in service_dict:
+                    service_dict["extraPodSpec"] = {}
+                
+                # Add volumes for ConfigMap and hostPath
+                if "volumes" not in service_dict["extraPodSpec"]:
+                    service_dict["extraPodSpec"]["volumes"] = []
+                
+                # Add ConfigMap volume (source code)
+                service_dict["extraPodSpec"]["volumes"].append({
+                    "name": "cuda-fault-lib-source",
+                    "configMap": {"name": "cuda-fault-injection-lib"}
+                })
+                
+                # Add emptyDir volume (for compiled library)
+                service_dict["extraPodSpec"]["volumes"].append({
+                    "name": "cuda-fault-lib",
+                    "emptyDir": {}
+                })
+                
+                # Add hostPath volume (for persistent toggle file)
+                service_dict["extraPodSpec"]["volumes"].append({
+                    "name": "node-fault-marker",
+                    "hostPath": {
+                        "path": "/var/lib/cuda-fault-test",
+                        "type": "DirectoryOrCreate"
+                    }
+                })
+                
+                # Add init container to compile library
+                if "initContainers" not in service_dict["extraPodSpec"]:
+                    service_dict["extraPodSpec"]["initContainers"] = []
+                
+                service_dict["extraPodSpec"]["initContainers"].append({
+                    "name": "compile-cuda-fault-lib",
+                    "image": "gcc:latest",
+                    "command": ["sh", "-c"],
+                    "args": [
+                        "gcc -shared -fPIC -Wall -Wextra /source/cuda_intercept.c -o /dest/cuda_intercept.so -ldl && "
+                        "chmod 755 /dest/cuda_intercept.so && "
+                        "echo 'Compiled CUDA fault library for Linux' && "
+                        "ls -lh /dest/cuda_intercept.so && "
+                        "file /dest/cuda_intercept.so"
+                    ],
+                    "volumeMounts": [
+                        {
+                            "name": "cuda-fault-lib-source",
+                            "mountPath": "/source",
+                            "readOnly": True
+                        },
+                        {
+                            "name": "cuda-fault-lib",
+                            "mountPath": "/dest"
+                        }
+                    ]
+                })
+                
+                # Add volume mounts to main container
+                if "mainContainer" not in service_dict["extraPodSpec"]:
+                    service_dict["extraPodSpec"]["mainContainer"] = {}
+                if "volumeMounts" not in service_dict["extraPodSpec"]["mainContainer"]:
+                    service_dict["extraPodSpec"]["mainContainer"]["volumeMounts"] = []
+                
+                # Mount compiled library
+                service_dict["extraPodSpec"]["mainContainer"]["volumeMounts"].append({
+                    "name": "cuda-fault-lib",
+                    "mountPath": "/cuda-fault",
+                    "readOnly": True
+                })
+                
+                # Mount hostPath for toggle file
+                service_dict["extraPodSpec"]["mainContainer"]["volumeMounts"].append({
+                    "name": "node-fault-marker",
+                    "mountPath": "/host-fault",
+                    "readOnly": False
+                })
+                
+                print(f"      ✓ Added env vars: {[e['name'] for e in env_vars]}")
+                print(f"      ✓ Added init container to compile library")
+                print(f"      ✓ Added volumes and mounts")
+                
+            except KeyError as e:
+                print(f"      ✗ Service {service_name} not found in deployment spec: {e}")
+                return False
+        
+        print(f"    ✓ Deployment spec patched for {len(service_names)} service(s)")
+        return True
+
     def patch_deployment_for_cuda_fault(
         self,
         deployment_name: str,
@@ -152,15 +324,20 @@ class CUDAFaultInjector:
         target_node: Optional[str] = None,
         xid_type: int = 79,
         passthrough_mode: bool = False,
+        target_gpu: Optional[int] = None,
     ) -> bool:
         """
-        Patch deployment to enable CUDA fault injection.
+        Patch running Kubernetes deployment to enable CUDA fault injection.
+        
+        NOTE: This patches a RUNNING deployment in Kubernetes.
+        Use patch_deployment_spec_for_cuda_fault() to modify the spec before deployment.
 
         Adds:
         - ConfigMap volume with library source
         - Init container to compile library
         - LD_PRELOAD environment variable
         - CUDA_XID_TYPE environment variable
+        - CUDA_FAULT_GPU_ID environment variable (if target_gpu specified)
         - CUDA_FAULT_INJECTION_ENABLED (0 in passthrough mode, 1 otherwise)
         - Node affinity (if target_node specified)
 
@@ -171,6 +348,7 @@ class CUDAFaultInjector:
             xid_type: XID error type to simulate (79, 48, 94, 95, 43, 74). Default: 79
             passthrough_mode: If True, set CUDA_FAULT_INJECTION_ENABLED=0
                             (library loaded but faults disabled for baseline)
+            target_gpu: Specific GPU ID to target (None = all GPUs)
 
         Returns:
             True if patch succeeded
@@ -198,6 +376,7 @@ class CUDAFaultInjector:
                 target_node=target_node,
                 xid_type=xid_type,
                 passthrough_mode=passthrough_mode,
+                target_gpu=target_gpu,
             )
 
         except Exception as e:
@@ -389,7 +568,7 @@ class CUDAFaultInjector:
             return False
 
     def enable_cuda_faults_via_toggle(
-        self, pods: List[client.V1Pod], namespace: str, enable: bool = True
+        self, pods: List, namespace: str, enable: bool = True
     ) -> bool:
         """
         Enable or disable CUDA faults on running pods via environment variable toggle.
@@ -398,7 +577,7 @@ class CUDAFaultInjector:
         without restarting them. Requires the CUDA library to already be loaded.
 
         Args:
-            pods: List of pods to toggle faults on
+            pods: List of pod objects (kr8s.Pod or client.V1Pod) to toggle faults on
             namespace: Kubernetes namespace
             enable: True to enable faults, False to disable
 
@@ -485,13 +664,13 @@ class CUDAFaultInjector:
         return success_count > 0
 
     def disable_cuda_faults_via_toggle(
-        self, pods: List[client.V1Pod], namespace: str
+        self, pods: List, namespace: str
     ) -> bool:
         """
         Disable CUDA faults on running pods via toggle.
 
         Args:
-            pods: List of pod objects to disable faults on
+            pods: List of pod objects (kr8s.Pod or client.V1Pod) to disable faults on
             namespace: Kubernetes namespace
 
         Returns:
@@ -500,14 +679,14 @@ class CUDAFaultInjector:
         return self.enable_cuda_faults_via_toggle(pods, namespace, enable=False)
 
     def cleanup_node_fault_markers(
-        self, pods: List[client.V1Pod], namespace: str
+        self, pods: List, namespace: str
     ) -> bool:
         """
         Remove persistent fault marker files from node hostPath.
         This cleans up /host-fault/cuda_fault_enabled to prevent future tests from failing.
 
         Args:
-            pods: List of pods (to access nodes)
+            pods: List of pod objects (kr8s.Pod or client.V1Pod) to access nodes
             namespace: Kubernetes namespace
 
         Returns:

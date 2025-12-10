@@ -262,26 +262,24 @@ async def _setup_hardware_faults(
         return False
     logger.info("    ✓ ConfigMap created")
     
-    # Step 2: Patch deployment for EACH hardware fault
+    # Step 2: Patch deployment spec for EACH hardware fault
     for hw_fault in hardware_faults:
-        logger.info(f"\n[2/2] Patching deployment for XID {hw_fault.xid_type}...")
+        logger.info(f"\n[2/2] Patching deployment spec for XID {hw_fault.xid_type}...")
         logger.info(f"    → Target GPU: {hw_fault.target_gpu if hw_fault.target_gpu is not None else 'all'}")
         logger.info(f"    → Toggle delay: {hw_fault.toggle_delay}s")
         logger.info(f"    → Initial state: DISABLED (will toggle ON after {hw_fault.toggle_delay}s)")
         
-        if not cuda_injector.patch_deployment_for_cuda_fault(
-            deployment_name=deployment_spec.name,
-            namespace=namespace,
-            target_node=None,  # Don't pin to specific node
+        if not cuda_injector.patch_deployment_spec_for_cuda_fault(
+            deployment_spec=deployment_spec,
+            service_names=hw_fault.service_names,
             xid_type=hw_fault.xid_type,
-            after_step=None,  # Use toggle instead
-            after_seconds=None,  # Disabled - using toggle
+            passthrough_mode=True,  # Start with faults disabled (will toggle ON during test)
             target_gpu=hw_fault.target_gpu,
         ):
-            logger.error("    ✗ Failed to patch deployment")
+            logger.error("    ✗ Failed to patch deployment spec")
             return False
         
-        logger.info("    ✓ Deployment patched with LD_PRELOAD and fault library")
+        logger.info("    ✓ Deployment spec patched with LD_PRELOAD and fault library")
         logger.info("    ✓ Pods will start with injection DISABLED")
     
     logger.info(f"\n{'='*80}")
