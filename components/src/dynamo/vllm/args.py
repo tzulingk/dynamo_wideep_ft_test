@@ -215,15 +215,16 @@ def parse_args() -> Config:
     # Note: Only apply for NIXL - other connectors (kvbm, lmcache) work fine with UniProcExecutor
     # and forcing mp can expose race conditions in vLLM's scheduler.
     # See: https://github.com/vllm-project/vllm/issues/29369
-    connector_list = [c.lower() for c in args.connector] if args.connector else []
-    uses_nixl = "nixl" in connector_list
-    tp_size = getattr(engine_args, "tensor_parallel_size", None) or 1
-    if uses_nixl and tp_size == 1 and engine_args.distributed_executor_backend is None:
-        logger.info(
-            "Setting --distributed-executor-backend=mp for TP=1 to avoid "
-            "UniProcExecutor GIL contention with NIXL connector"
-        )
-        engine_args.distributed_executor_backend = "mp"
+    # DISABLED FOR NOW - Commented out to avoid setting mp backend for TP=1
+    # connector_list = [c.lower() for c in args.connector] if args.connector else []
+    # uses_nixl = "nixl" in connector_list
+    # tp_size = getattr(engine_args, "tensor_parallel_size", None) or 1
+    # if uses_nixl and tp_size == 1 and engine_args.distributed_executor_backend is None:
+    #     logger.info(
+    #         "Setting --distributed-executor-backend=mp for TP=1 to avoid "
+    #         "UniProcExecutor GIL contention with NIXL connector"
+    #     )
+    #     engine_args.distributed_executor_backend = "mp"
 
     if engine_args.enable_prefix_caching is None:
         logger.debug(
@@ -458,7 +459,8 @@ def overwrite_args(config):
         ensure_side_channel_host()
 
     defaults = {
-        "task": "generate",
+        # PR: #30397 removed task.
+        "runner": "generate",
         # As of vLLM >=0.10.0 the engine unconditionally calls
         # `sampling_params.update_from_tokenizer(...)`, so we can no longer
         # skip tokenizer initialisation.  Setting this to **False** avoids

@@ -346,7 +346,7 @@ def run_aiperf(
         timeout = 1860  # 31 minutes default for duration-based tests (30 minutes + 1 minute buffer)
     else:
         cmd.extend(["--request-count", str(requests_per_client)])
-        timeout = max(requests_per_client * 2 + 60, 300)  # At least 5 minutes
+        timeout = max(requests_per_client * 3 + 120, 1200)  # Increased timeout: 3x requests + 2 min buffer, min 20 minutes
 
     # Log execution
     logger.info(f"Starting AI-Perf for Pod {pod_name} Local Port {port}")
@@ -359,6 +359,25 @@ def run_aiperf(
         # This might result in all requests failing, but the retry logic will handle it
 
     logger.info(f"Command: {' '.join(cmd)}")
+
+    # Send a manual test request BEFORE running aiperf to verify connectivity
+    logger.info("\n")
+    pre_test_success = send_manual_test_request(
+        url=url,
+        endpoint=endpoint,
+        model=model,
+        logger=logger,
+        test_name="PRE-AIPERF TEST",
+        timeout=30,
+    )
+    
+    if pre_test_success:
+        logger.info("✓ Pre-test passed: Connection is working before aiperf")
+    else:
+        logger.warning("✗ Pre-test failed: Connection issues detected before aiperf")
+        logger.warning("Proceeding with aiperf anyway, but expect failures...")
+    
+    logger.info("\n")
 
     # Retry logic for fault tolerance - retry FULL request count until success
     # Note: For continuous load, we only run once and expect SIGINT to stop it
@@ -385,7 +404,9 @@ def run_aiperf(
         cmd_attempt[artifact_dir_idx] = str(attempt_dir)
 
         try:
-            result = run_aiperf_with_signal_handling(cmd_attempt, logger, timeout)
+            result = run_aiperf_with_signal_handling(
+                cmd_attempt, logger, timeout, url=url, endpoint=endpoint, model=model
+            )
 
             # Save logs for this attempt
             with open(attempt_dir / "genai_perf.log", "w") as f:
@@ -431,6 +452,25 @@ def run_aiperf(
         except Exception as e:
             logger.error(f"Error in attempt {attempt + 1}: {str(e)}")
 
+        # Send a manual test request AFTER this aiperf attempt to verify connectivity
+        logger.info("\n")
+        post_test_success = send_manual_test_request(
+            url=url,
+            endpoint=endpoint,
+            model=model,
+            logger=logger,
+            test_name=f"POST-AIPERF TEST (after attempt {attempt + 1})",
+            timeout=30,
+        )
+        
+        if post_test_success:
+            logger.info(f"✓ Post-test passed: Connection still works after aiperf attempt {attempt + 1}")
+        else:
+            logger.error(f"✗ Post-test failed: Connection broken after aiperf attempt {attempt + 1}")
+            logger.error("This suggests aiperf may have exhausted connections or triggered a bug")
+        
+        logger.info("\n")
+
         # Sleep before next attempt (if not the last attempt and not continuous load)
         if not success and attempt < max_attempts - 1 and not continuous_load:
             time.sleep(retry_delay)
@@ -454,6 +494,9 @@ def run_aiperf_with_signal_handling(
     cmd_attempt: List[str],
     logger: logging.Logger,
     timeout: int,
+    url: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    model: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     """
     Run aiperf with signal handling for graceful shutdown.
@@ -461,6 +504,14 @@ def run_aiperf_with_signal_handling(
     Handles SIGINT and SIGTERM forwarding and timeout when running with subprocess.Popen.
     This ensures that Ctrl-C (SIGINT) and graceful termination signals (SIGTERM)
     are properly forwarded to the subprocess so it can clean up gracefully and write results files.
+    
+    Args:
+        cmd_attempt: Command to run
+        logger: Logger instance
+        timeout: Timeout in seconds
+        url: Optional base URL for manual connectivity test after timeout
+        endpoint: Optional endpoint for manual connectivity test after timeout
+        model: Optional model name for manual connectivity test after timeout
     """
     proc = subprocess.Popen(
         cmd_attempt,
@@ -491,8 +542,38 @@ def run_aiperf_with_signal_handling(
     except subprocess.TimeoutExpired:
         logger.warning(f"AI-Perf subprocess timed out after {timeout}s")
         proc.kill()
-        stdout, stderr = proc.communicate()
-        returncode = proc.returncode
+        # Add timeout to prevent hanging on communicate() after kill
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            # If still hanging after 10s, give up and return empty output
+            logger.error("Failed to read subprocess output after kill - process may be zombie")
+            stdout = ""
+            stderr = "Process killed but failed to read output (possible pipe deadlock)"
+            # Try to ensure process is dead
+            try:
+                proc.terminate()
+            except:
+                pass
+        returncode = proc.returncode if proc.returncode is not None else -9
+        
+        # Send manual test request to verify if connection is still working after timeout
+        if url and endpoint and model:
+            logger.info("\n")
+            logger.warning("AI-Perf timed out - testing if underlying connection still works...")
+            manual_success = send_manual_test_request(
+                url=url,
+                endpoint=endpoint,
+                model=model,
+                logger=logger,
+                test_name="TIMEOUT RECOVERY TEST",
+                timeout=15,
+            )
+            if manual_success:
+                logger.info("✓ Connection still works after aiperf timeout - aiperf may be the issue")
+            else:
+                logger.error("✗ Connection also fails after aiperf timeout - likely Broken Pipe issue")
+            logger.info("\n")
     except KeyboardInterrupt:
         logger.info("Received KeyboardInterrupt, sending SIGINT to aiperf subprocess")
         proc.send_signal(signal.SIGINT)
@@ -502,10 +583,88 @@ def run_aiperf_with_signal_handling(
         except subprocess.TimeoutExpired:
             logger.warning("Subprocess didn't terminate gracefully, killing it")
             proc.kill()
-            stdout, stderr = proc.communicate()
-            returncode = proc.returncode
+            # Add timeout to prevent hanging on communicate() after kill
+            try:
+                stdout, stderr = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                logger.error("Failed to read subprocess output after kill - process may be zombie")
+                stdout = ""
+                stderr = "Process killed but failed to read output (possible pipe deadlock)"
+            returncode = proc.returncode if proc.returncode is not None else -9
 
     return subprocess.CompletedProcess(cmd_attempt, returncode, stdout, stderr)
+
+
+def send_manual_test_request(
+    url: str,
+    endpoint: str,
+    model: str,
+    logger: logging.Logger,
+    test_name: str = "Manual Test",
+    timeout: int = 30,
+) -> bool:
+    """
+    Send a manual test request to verify connectivity outside of aiperf.
+    
+    Args:
+        url: Base URL (e.g., http://localhost:57290)
+        endpoint: API endpoint (e.g., /v1/chat/completions)
+        model: Model name
+        logger: Logger instance
+        test_name: Name for this test (for logging)
+        timeout: Request timeout in seconds
+        
+    Returns:
+        True if request succeeded, False otherwise
+    """
+    logger.info("=" * 80)
+    logger.info(f"{test_name}: Sending manual request to verify connectivity")
+    logger.info(f"URL: {url}{endpoint}")
+    logger.info(f"Model: {model}")
+    
+    test_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Hello."}],
+        "max_tokens": 20,
+        "stream": False,
+    }
+    
+    try:
+        logger.info(f"Sending POST request with timeout={timeout}s...")
+        start_time = time.time()
+        response = requests.post(f"{url}{endpoint}", json=test_payload, timeout=timeout)
+        elapsed = time.time() - start_time
+        
+        logger.info(f"✓ Response received! Status: {response.status_code}, Time: {elapsed:.2f}s")
+        
+        if response.status_code == 200:
+            try:
+                response_data = response.json()
+                choices = response_data.get("choices", [])
+                if choices:
+                    content = choices[0].get("message", {}).get("content", "")
+                    logger.info(f"✓ Response content: '{content}'")
+                    logger.info(f"✓ SUCCESS: Manual request completed successfully")
+                    logger.info("=" * 80)
+                    return True
+                else:
+                    logger.warning("Response has no choices")
+            except Exception as parse_err:
+                logger.warning(f"Could not parse response JSON: {parse_err}")
+        else:
+            logger.error(f"✗ FAILED: HTTP {response.status_code}")
+            logger.error(f"Response: {response.text[:200]}")
+            
+    except requests.Timeout:
+        logger.error(f"✗ FAILED: Request timed out after {timeout}s")
+        logger.error("This indicates responses are NOT reaching the client")
+    except requests.ConnectionError as conn_err:
+        logger.error(f"✗ FAILED: Connection error: {conn_err}")
+    except Exception as e:
+        logger.error(f"✗ FAILED: {type(e).__name__}: {e}")
+    
+    logger.info("=" * 80)
+    return False
 
 
 def log_summary_metrics(

@@ -286,6 +286,29 @@ class CUDAFaultInjector:
                     ]
                 })
                 
+                # Add init container to initialize toggle file
+                # Always start with toggle file = 0 (disabled) to prevent immediate injection
+                # Test will toggle it to 1 after the specified delay
+                service_dict["extraPodSpec"]["initContainers"].append({
+                    "name": "init-cuda-fault-toggle",
+                    "image": "busybox:latest",
+                    "command": ["sh", "-c"],
+                    "args": [
+                        f"mkdir -p /host-fault && "
+                        f"echo '0' > /host-fault/cuda_fault_enabled && "
+                        f"chmod 666 /host-fault/cuda_fault_enabled && "  # Ensure writable
+                        f"echo 'Initialized CUDA fault toggle to 0 (disabled)' && "
+                        f"cat /host-fault/cuda_fault_enabled"
+                    ],
+                    "volumeMounts": [
+                        {
+                            "name": "node-fault-marker",
+                            "mountPath": "/host-fault",
+                            "readOnly": False
+                        }
+                    ]
+                })
+                
                 # Add volume mounts to main container
                 if "mainContainer" not in service_dict["extraPodSpec"]:
                     service_dict["extraPodSpec"]["mainContainer"] = {}
@@ -307,8 +330,9 @@ class CUDAFaultInjector:
                 })
                 
                 print(f"      ✓ Added env vars: {[e['name'] for e in env_vars]}")
-                print(f"      ✓ Added init container to compile library")
+                print(f"      ✓ Added init containers: compile library, initialize toggle")
                 print(f"      ✓ Added volumes and mounts")
+                print(f"      ✓ Init container will set toggle file = 0 (disabled at startup)")
                 
             except KeyError as e:
                 print(f"      ✗ Service {service_name} not found in deployment spec: {e}")

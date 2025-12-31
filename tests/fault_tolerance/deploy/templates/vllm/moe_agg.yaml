@@ -72,6 +72,14 @@ spec:
         #   value: "1"
         # - name: VLLM_TEST_INJECT_ERROR_STEP
         #   value: "2"
+        - name: NCCL_ASYNC_ERROR_HANDLING
+          value: "1"
+        # Reduce from 600s to 30s so errors surface faster
+        - name: TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC
+          value: "30"
+        # Reduce watchdog check interval (default is 60s)
+        - name: TORCH_NCCL_WATCHDOG_INTERVAL_MS
+          value: "10000"  # Check every 10 seconds
       extraPodSpec:
         imagePullSecrets:
           - name: nvcr-imagepullsecret
@@ -97,7 +105,9 @@ spec:
             - "1024"
             - --enable-expert-parallel
             - --enable-eplb
-            - --fault-tolerance    
+          #   - --fault-tolerance    
+            - --fault-tolerance-mode
+            - "lightweight"
             - --eplb-config.num_redundant_experts
             - "64"
             - --eplb-config.window_size

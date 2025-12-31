@@ -12,13 +12,27 @@
  *   43  - GPU stopped responding (CUDA_ERROR_LAUNCH_TIMEOUT)
  *   74  - NVLink error (CUDA_ERROR_PEER_ACCESS_UNSUPPORTED)
  *
+ * GPU-Specific Targeting:
+ *   Set CUDA_FAULT_GPU_ID=N to inject faults only on GPU N
+ *   Logs will show:
+ *     ✓ = Injection happening (GPU matches target)
+ *     ✗ = Not injecting (GPU doesn't match target)
+ *     ○ = Target GPU but injection disabled
+ *
+ * Toggle File Priority:
+ *   The toggle file (/host-fault/cuda_fault_enabled) is checked on every call
+ *   and overrides the environment variable if present. This allows runtime
+ *   toggling of faults during tests.
+ *
  * Compile:
  *   gcc -shared -fPIC -ldl cuda_intercept.c -o cuda_intercept.so
  *
  * Use:
- *   export CUDA_FAULT_INJECTION_ENABLED=1
- *   export CUDA_XID_TYPE=79  # or 48, 94, 95, 43, 74
+ *   export CUDA_FAULT_INJECTION_ENABLED=0  # Start disabled
+ *   export CUDA_XID_TYPE=74  # NVLink error
+ *   export CUDA_FAULT_GPU_ID=2  # Target only GPU 2
  *   LD_PRELOAD=/path/to/cuda_intercept.so python -m vllm.entrypoints.api_server
+ *   # Later: write "1" to /host-fault/cuda_fault_enabled to enable
  */
 
 #include <dlfcn.h>
@@ -175,7 +189,20 @@ should_inject_fault()
   if (real_get_device && real_get_device(&current_device) == cudaSuccess) {
     // Only inject if current device matches target
     if (current_device == target_gpu_id) {
+      static int first_match = 1;
+      if (first_match) {
+        fprintf(stderr, "[CUDA FAULT INJECTION] ✓ Current GPU %d matches target GPU %d - INJECTING\n", 
+                current_device, target_gpu_id);
+        first_match = 0;
+      }
       return 1;
+    } else {
+      static int logged_mismatches[16] = {0};  // Track which GPUs we've logged
+      if (current_device >= 0 && current_device < 16 && !logged_mismatches[current_device]) {
+        fprintf(stderr, "[CUDA FAULT INJECTION] ✗ Current GPU %d != target GPU %d - NOT INJECTING\n", 
+                current_device, target_gpu_id);
+        logged_mismatches[current_device] = 1;
+      }
     }
   }
   
@@ -196,12 +223,20 @@ get_error_code()
 static void
 log_intercept(const char* func_name, cudaError_t error_code)
 {
-  if (should_inject_fault()) {
-    int inject, xid;
-    cudaError_t err;
-    get_fault_config(&inject, &xid, &err);
-    fprintf(stderr, "[XID %d SIM] %s() intercepted -> error %d\n", xid, func_name, error_code);
+  int inject, xid;
+  cudaError_t err;
+  get_fault_config(&inject, &xid, &err);
+  
+  // Get current GPU for context
+  int current_gpu = -1;
+  typedef cudaError_t (*cudaGetDevice_t)(int*);
+  cudaGetDevice_t real_get_device = (cudaGetDevice_t)dlsym(RTLD_NEXT, "cudaGetDevice");
+  if (real_get_device) {
+    real_get_device(&current_gpu);
   }
+  
+  fprintf(stderr, "[XID %d SIM] GPU %d: %s() -> ERROR %d\n", 
+          xid, current_gpu, func_name, error_code);
 }
 
 // Intercept: Get device count
@@ -236,20 +271,51 @@ cudaSetDevice(int device)
     target_gpu_id = gpu_env ? atoi(gpu_env) : -1;
   }
   
+  // Check if injection is enabled
+  int inject_enabled, xid;
+  cudaError_t error;
+  get_fault_config(&inject_enabled, &xid, &error);
+  
   // For GPU-specific targeting, check if this is the target device
   int should_inject = 0;
   if (target_gpu_id < 0) {
     // Targeting all GPUs - use normal check
     should_inject = should_inject_fault();
+    if (should_inject) {
+      fprintf(stderr, "[CUDA FAULT INJECTION] cudaSetDevice(%d) - ALL GPUs targeted, INJECTING XID %d\n", 
+              device, xid);
+    }
   } else if (device == target_gpu_id) {
     // This is the target GPU - check if injection is enabled
-    int inject, xid;
-    cudaError_t error;
-    get_fault_config(&inject, &xid, &error);
-    should_inject = inject;
+    should_inject = inject_enabled;
+    
+    static int was_disabled = 1;  // Track state transitions
     
     if (should_inject) {
-      fprintf(stderr, "[CUDA FAULT INJECTION] cudaSetDevice(%d) - TARGET GPU, injecting fault!\n", device);
+      if (was_disabled) {
+        // State transition: DISABLED -> ENABLED
+        fprintf(stderr, "\n[CUDA FAULT INJECTION] ⚡ INJECTION NOW ENABLED - Starting fault injection on GPU %d (XID %d)\n\n", 
+                device, xid);
+        was_disabled = 0;
+      }
+      fprintf(stderr, "[CUDA FAULT INJECTION] ✓ cudaSetDevice(%d) - TARGET GPU MATCH, INJECTING XID %d!\n", 
+              device, xid);
+    } else {
+      // Only log the "disabled" message once to avoid spam
+      static int logged_disabled = 0;
+      if (!logged_disabled) {
+        fprintf(stderr, "[CUDA FAULT INJECTION] ○ cudaSetDevice(%d) - TARGET GPU but injection DISABLED (will enable after delay)\n", 
+                device);
+        logged_disabled = 1;
+      }
+    }
+  } else {
+    // Not the target GPU - only log once per GPU
+    static int logged_non_target[16] = {0};
+    if (device >= 0 && device < 16 && !logged_non_target[device] && inject_enabled) {
+      fprintf(stderr, "[CUDA FAULT INJECTION] ✗ cudaSetDevice(%d) - NOT target GPU %d, passing through\n", 
+              device, target_gpu_id);
+      logged_non_target[device] = 1;
     }
   }
   

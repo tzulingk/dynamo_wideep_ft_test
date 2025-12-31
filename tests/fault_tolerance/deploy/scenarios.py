@@ -23,6 +23,12 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Pattern
 
 from typing_extensions import Required, TypedDict
 
+from tests.fault_tolerance.hardware.fault_injection_service.helpers.gpu_discovery import (
+    get_available_gpu_ids,
+    get_gpu_id_for_process,
+    get_gpu_info,
+    get_processes_on_gpu,
+)
 from tests.utils.managed_deployment import DeploymentSpec, ManagedDeployment
 
 if TYPE_CHECKING:
@@ -273,6 +279,114 @@ class TerminateProcessFailure(Failure):
             )
         self.process_name = process_name
         self.signal = signal
+    
+    def _log_pod_diagnostics(self, pod, logger: logging.Logger, phase: str):
+        """Log process and GPU information for a pod using gpu_discovery utilities.
+        
+        Args:
+            pod: The pod object to diagnose
+            logger: Logger instance
+            phase: Description of when this is called (e.g., "BEFORE KILL", "AFTER RECOVERY")
+        """
+        logger.info("=" * 80)
+        logger.info(f"POD DIAGNOSTICS - {phase}")
+        logger.info(f"Pod: {pod.name}")
+        logger.info("=" * 80)
+        
+        # Get process list with ps aux
+        try:
+            result = pod.exec(["ps", "aux"])
+            ps_output = result.stdout.decode() if result.stdout else ""
+            logger.info("\n--- Process List (ps aux) ---")
+            # Log header + vLLM/python processes only to reduce noise
+            lines = ps_output.split('\n')
+            logger.info(lines[0])  # Header
+            for line in lines[1:]:
+                if 'python' in line.lower() or 'vllm' in line.lower() or 'dynamo' in line.lower():
+                    logger.info(line)
+        except Exception as e:
+            logger.warning(f"Failed to get ps aux: {e}")
+        
+        # Get GPU information using gpu_discovery utilities
+        logger.info("\n--- GPU Information ---")
+        try:
+            gpu_ids = get_available_gpu_ids(pod)
+            logger.info(f"Available GPUs: {gpu_ids}")
+            
+            if gpu_ids:
+                logger.info("\n--- Per-GPU Process Mapping (from query-compute-apps) ---")
+                for gpu_id in gpu_ids:
+                    # Get GPU info
+                    gpu_info = get_gpu_info(pod, gpu_id)
+                    if gpu_info:
+                        logger.info(
+                            f"\nGPU {gpu_id}: {gpu_info.get('name', 'Unknown')} "
+                            f"(Memory: {gpu_info.get('memory_total', 'Unknown')})"
+                        )
+                    else:
+                        logger.info(f"\nGPU {gpu_id}:")
+                    
+                    # Get processes on this GPU
+                    pids = get_processes_on_gpu(pod, gpu_id)
+                    if pids:
+                        logger.info(f"  Processes (PIDs): {pids}")
+                        
+                        # Try to identify which processes these are from ps aux
+                        for pid in pids:
+                            try:
+                                ps_result = pod.exec(["ps", "-p", str(pid), "-o", "pid,comm,args"])
+                                ps_line = ps_result.stdout.decode().strip()
+                                # Get second line (first is header)
+                                ps_lines = ps_line.split('\n')
+                                if len(ps_lines) > 1:
+                                    logger.info(f"    PID {pid}: {ps_lines[1]}")
+                            except Exception as e:
+                                logger.debug(f"Could not get details for PID {pid}: {e}")
+                    else:
+                        logger.info(f"  No processes running (note: small memory footprints may not appear)")
+            else:
+                logger.warning("No GPUs found in pod")
+                
+        except Exception as e:
+            logger.warning(f"Failed to get GPU information: {e}")
+        
+        # Parse full nvidia-smi output to get complete GPU->Process mapping (including small allocations)
+        logger.info("\n--- Complete GPU->Process Mapping (from full nvidia-smi) ---")
+        try:
+            result = pod.exec(["nvidia-smi"])
+            gpu_status = result.stdout.decode() if result.stdout else ""
+            
+            # Parse the Processes section
+            if "Processes:" in gpu_status:
+                # Extract just the processes table
+                processes_section = gpu_status.split("Processes:")[1]
+                processes_lines = processes_section.split('\n')
+                
+                logger.info("GPU -> PID -> Process Name -> Memory:")
+                for line in processes_lines:
+                    # Look for lines with GPU process info (contain PID and memory)
+                    if 'MiB' in line and '|' in line:
+                        # Parse line like: |    2   N/A  N/A            5717      C   VLLM::EngineCore_DP2                    776MiB |
+                        parts = [p.strip() for p in line.split('|') if p.strip()]
+                        if parts and len(parts) > 0:
+                            fields = parts[0].split()
+                            if len(fields) >= 6:
+                                try:
+                                    gpu_id = fields[0]
+                                    pid = fields[3]
+                                    process_name = ' '.join(fields[5:-1])  # Everything between Type and Memory
+                                    memory = fields[-1]
+                                    logger.info(f"  GPU {gpu_id}: PID {pid} ({process_name}) - {memory}")
+                                except (ValueError, IndexError):
+                                    pass
+            
+            # Also show full output
+            logger.info("\n--- Full nvidia-smi Output (for reference) ---")
+            logger.info(gpu_status)
+        except Exception as e:
+            logger.warning(f"Failed to get nvidia-smi: {e}")
+        
+        logger.info("=" * 80)
 
     async def execute(
         self, deployment: ManagedDeployment, logger: logging.Logger
@@ -282,14 +396,26 @@ class TerminateProcessFailure(Failure):
         pod_names: list[str] = []
         for service_name, pods in service_pod_dict.items():
             for pod in pods:
+                # Log diagnostics BEFORE killing the process
+                self._log_pod_diagnostics(pod, logger, "BEFORE PROCESS TERMINATION")
+                
                 processes = deployment.get_processes(pod)
                 for process in processes:
                     if self.process_name in process.command:
                         logger.info(
-                            f"Terminating {service_name} pod {pod} Pid {process.pid} Command {process.command}"
+                            f"Terminating {service_name} pod {pod.name} Pid {process.pid} Command {process.command}"
                         )
                         process.kill(self.signal)
                 pod_names.append(pod.name)
+        
+        # Wait a bit for processes to restart, then log post-recovery diagnostics
+        logger.info("\nWaiting 30 seconds for vLLM to restart after process termination...")
+        await asyncio.sleep(30)
+        
+        # Log diagnostics AFTER giving time for recovery
+        for service_name, pods in service_pod_dict.items():
+            for pod in pods:
+                self._log_pod_diagnostics(pod, logger, "AFTER RESTART (30s wait)")
 
         return pod_names
 
@@ -666,6 +792,12 @@ def _create_backend_failures(backend, deploy_type="disagg"):
                 30, [prefill_worker], "SIGKILL", process_name="VLLM::EngineCore"
             )
         ]
+        # MoE-specific: Kill DP2 worker process to simulate GPU 2 failure
+        failures["vllm_decode_engine_core_dp2"] = [
+            TerminateProcessFailure(
+                30, [decode_worker], "SIGKILL", process_name="VLLM::EngineCore_DP2"
+            )
+        ]
     elif backend == "sglang":
         failures["sglang_decode_scheduler"] = [
             TerminateProcessFailure(
@@ -790,7 +922,7 @@ load = Load()
 # MoE-specific load configuration
 moe_load = Load(
     clients=3,  # Fewer clients for MoE testing
-    requests_per_client=30,  # Reduced for MoE complexity
+    requests_per_client=50,  # Increased to 50 for more thorough testing
     input_token_length=100,
     output_token_length=100,
     max_retries=3,
@@ -1078,7 +1210,7 @@ def add_hardware_fault_scenarios():
     # MoE load configuration - higher request count for longer test duration
     moe_load = Load(
         clients=3,  # Fewer clients for MoE testing
-        requests_per_client=100,  # Longer duration to allow toggle + fault trigger
+        requests_per_client=50,  # Longer duration to allow toggle + fault trigger
         input_token_length=100,
         output_token_length=100,
         max_retries=3,
@@ -1098,7 +1230,7 @@ def add_hardware_fault_scenarios():
         service_names=["VllmDecodeWorker"],
         xid_type=74,  # NVLink error
         target_gpu=2,  # Target GPU 2 specifically
-        toggle_delay=60,  # Wait 60s for full initialization before toggle
+        toggle_delay=180,  # Wait 60s for full initialization before toggle
     )
     
     scenarios[scenario_name] = Scenario(

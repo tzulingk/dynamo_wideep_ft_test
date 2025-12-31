@@ -273,7 +273,7 @@ async def _setup_hardware_faults(
             deployment_spec=deployment_spec,
             service_names=hw_fault.service_names,
             xid_type=hw_fault.xid_type,
-            passthrough_mode=True,  # Start with faults disabled (will toggle ON during test)
+            passthrough_mode=False,
             target_gpu=hw_fault.target_gpu,
         ):
             logger.error("    ✗ Failed to patch deployment spec")

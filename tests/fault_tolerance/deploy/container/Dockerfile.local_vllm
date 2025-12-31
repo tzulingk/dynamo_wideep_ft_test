@@ -110,7 +110,7 @@ RUN if [ -f ${VIRTUAL_ENV}/lib/python${PYTHON_VERSION}/site-packages/__editable_
         \( -name "__editable__.deep_ep*.pth" -o \
            -name "__editable___deep_ep*_finder.py" -o \
            -name "__editable___vllm*_finder.py" \) \
-        -exec sed -i "s|/vllm-workspace|/opt/vllm|g" {} \; && \
+        -exec sed -i "s|/vllm-workspace|/opt/vllm|g" {} \;
 
 # Set LD_LIBRARY_PATH for all components
 ENV LD_LIBRARY_PATH=\

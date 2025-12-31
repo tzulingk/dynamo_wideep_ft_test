@@ -18,6 +18,14 @@ from kr8s.objects import Pod, Service
 from kubernetes_asyncio import client, config
 from kubernetes_asyncio.client import exceptions
 
+try:
+    from tests.fault_tolerance.hardware.fault_injection_service.helpers.cuda_fault_injection import (
+        CUDAFaultInjector,
+    )
+    CUDA_FAULT_INJECTION_AVAILABLE = True
+except ImportError:
+    CUDA_FAULT_INJECTION_AVAILABLE = False
+
 
 def _get_workspace_dir() -> str:
     """Get workspace directory without depending on dynamo.common package.
@@ -978,10 +986,49 @@ class ManagedDeployment:
             )
             return None
 
+    def _cleanup_cuda_fault_markers(self):
+        """Clean up persistent CUDA fault toggle files from nodes.
+        
+        This prevents stale toggle files from previous test runs from affecting
+        subsequent tests. The toggle files are stored in hostPath volumes and
+        persist across pod restarts on the same node.
+        """
+        if not CUDA_FAULT_INJECTION_AVAILABLE:
+            self._logger.info("CUDA fault injection module not available, skipping cuda fault marker cleanup")
+            return  # CUDA fault injection module not available
+        
+        self._logger.info("Attempting to clean up CUDA fault markers...")
+        
+        try:
+            # Check if we have worker pods that might have CUDA fault injection
+            all_pods = self._core_api.list_namespaced_pod(
+                namespace=self.namespace,
+                label_selector="nvidia.com/dynamo-component-type=worker"
+            )
+            
+            if not all_pods.items:
+                self._logger.info("No worker pods found for CUDA fault marker cleanup")
+                return
+            
+            self._logger.info(f"Found {len(all_pods.items)} worker pod(s), cleaning markers...")
+            cuda_injector = CUDAFaultInjector()
+            if cuda_injector.cleanup_node_fault_markers(all_pods.items, self.namespace):
+                self._logger.info("✓ Cleaned up persistent CUDA fault markers from nodes")
+            else:
+                self._logger.warning("Could not clean all CUDA fault markers")
+        except Exception as e:
+            # Don't fail cleanup if this fails - it's best effort
+            self._logger.warning(f"Failed to clean CUDA fault markers: {e}")
+    
     async def _cleanup(self):
         try:
             # Collect logs/metrics first; any PFs opened here will be tracked and stopped below.
             self._get_service_logs()
+            
+            # Clean up persistent CUDA fault markers before deleting pods
+            # This prevents stale toggle files from affecting subsequent tests
+            self._cleanup_cuda_fault_markers()
+            
             self._logger.info(
                 f"Cleaning up {len(self._active_port_forwards)} active port forwards"
             )
